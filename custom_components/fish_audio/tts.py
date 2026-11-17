@@ -1,5 +1,27 @@
 """TTS platform for the Fish Audio integration."""
 
+# ============================================================================
+# This is a custom TTS component, NOT part of HA core (under
+# /config/custom_components/fish_audio, not HACS-managed). It started as a
+# modified copy of HA core's own TTS entity base and was built out into a
+# full Fish Audio integration: WebSocket streaming with sentence flushes,
+# short-reply ack caching to disk (see _ack_* methods), and an automatic
+# fallback from the free Fish model to the paid PAID_FALLBACK_MODEL below
+# when the free one errors (logged as a WARNING -- grep `ha core logs` for
+# "Fish free model failed" to see when/why that happened).
+#
+# Public repo (Apache-2.0): github.com/slm020/ha-fish-audio -- this file
+# can diverge from what's committed there; if you change this live copy,
+# copy it back into that repo and push, or a future "why is HA's copy
+# different from GitHub" will have no explanation.
+#
+# WebSocket message size (2026-11-17): Fish started sending PCM audio in
+# messages of up to ~256 KB. httpx_ws drops any message over 64 KB by
+# default, which showed up as "WebSocket disconnected unexpectedly" after
+# ~1.5 s of audio. The stream_websocket call below passes a larger
+# max_message_size_bytes (WS_MAX_MESSAGE_BYTES) to stop that.
+# ============================================================================
+
 import asyncio
 import hashlib
 import os
@@ -10,6 +32,7 @@ import logging
 from typing import Any, override
 
 from fishaudio import TTSConfig
+from fishaudio.core.websocket_options import WebSocketOptions
 from fishaudio.exceptions import APIError, RateLimitError
 from fishaudio.types import FlushEvent
 from sentence_stream import SentenceBoundaryDetector
@@ -47,6 +70,9 @@ from .const import (
     TTS_SUPPORTED_LANGUAGES,
 )
 from .error import UnexpectedError
+
+# Fish sends audio messages bigger than httpx_ws's 64 KB default.
+WS_MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 
 PARALLEL_UPDATES = 1
 # How many sentences may be synthesised at once (current one + look-ahead).
@@ -424,15 +450,17 @@ class FishAudioTTSEntity(TextToSpeechEntity):
                 model=params["model"],
                 format=params["format"],
                 config=params["config"],
+                ws_options=WebSocketOptions(max_message_size_bytes=WS_MAX_MESSAGE_BYTES),
             ):
                 got_audio = True
                 yield chunk
             return
         except Exception as err:  # noqa: BLE001
+            why = "; ".join(f"{type(e).__name__}: {e}" for e in (getattr(err, "exceptions", None) or [err]))
             if got_audio:
-                _LOGGER.error("Fish Audio WebSocket stream failed mid-reply: %s", err)
+                _LOGGER.error("Fish Audio WebSocket stream failed mid-reply: %s", why)
                 raise
-            _LOGGER.warning("Fish Audio WebSocket failed (%s), falling back to HTTP", err)
+            _LOGGER.warning("Fish Audio WebSocket failed (%s), falling back to HTTP", why)
             if str(params["model"]).endswith("-free"):
                 self._free_failed(err)
                 params = self._stream_params(request.options)
