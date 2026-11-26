@@ -468,9 +468,16 @@ class FishAudioTTSEntity(TextToSpeechEntity):
         async def replay():
             for sentence in sentences:
                 yield sentence
-            if not consumed_all:
-                async for text_chunk in source:
-                    yield text_chunk
+            # Serialise through source_lock: the cancelled WebSocket sender may still have an
+            # in-flight source.__anext__(); a second concurrent one raises "anext(): asynchronous
+            # generator is already running" (seen 5, 12, 26 Nov 2026). Do not revert to `async for`.
+            while not consumed_all:
+                async with source_lock:
+                    try:
+                        text_chunk = await source.__anext__()
+                    except StopAsyncIteration:
+                        break
+                yield text_chunk
 
         async for chunk in self._stream_audio_http(
             TTSAudioRequest(request.language, request.options, replay()), params
