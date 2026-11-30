@@ -91,6 +91,17 @@ WAV_HEADER = (b"RIFF" + struct.pack("<I", 0xFFFFFFFF) + b"WAVEfmt "
 # If the free model errors or is retired, use this paid model for a while instead of going silent.
 PAID_FALLBACK_MODEL = "s2.1-pro"
 FREE_COOLDOWN_SECONDS = 300
+# Slow-free detection (2026-11-30): the free model sometimes streams at well under real time, which makes the speaker
+# stutter. When a free reply arrives too slowly, replies go to the paid model; a background probe then tests the free
+# model every SLOW_PROBE_INTERVAL s (free, never heard) and releases it after SLOW_PROBE_PASSES fast probes in a row.
+SLOW_MIN_AUDIO = 3.0  # s of audio a reply needs before its speed is judged
+SLOW_RTF = 0.9  # audio seconds per wall second below this = free is too slow
+SLOW_MAX_STALL = 2.5  # or any single gap between audio chunks (after the first) longer than this
+PROBE_RTF = 1.3  # a probe must beat this to count as fast
+SLOW_PROBE_INTERVAL = 120
+SLOW_PROBE_PASSES = 2
+PAID_REPLY_CAP_PER_HOUR = 50  # safety cap on slow-mode paid replies; above it replies go back to free
+PROBE_TEXT = "Right then, the kitchen lights are on, the weather outside is rather dreary, and Dobby has been busy."
 # Pre-generated at start-up so they play with no Fish delay. Any other opener of ACK_MAX_CHARS or fewer is cached
 # the first time it is spoken; the phrases themselves come from the conversation agent, not from here.
 ACK_PHRASES = (
@@ -137,6 +148,9 @@ class FishAudioTTSEntity(TextToSpeechEntity):
         self._ack_mem: dict[str, bytes] = {}
         self._ack_filling: set[str] = set()
         self._free_down_until = 0.0
+        self._free_slow = False
+        self._probe_task: asyncio.Task | None = None
+        self._paid_reply_times: list[float] = []
         self._attr_unique_id = sub_entry.subentry_id
         # Configured speed must be a default option so it is part of the TTS cache key.
         self._attr_default_options = {
@@ -179,6 +193,61 @@ class FishAudioTTSEntity(TextToSpeechEntity):
         _LOGGER.warning("Fish free model failed (%s), using %s for %d s",
                         err, PAID_FALLBACK_MODEL, FREE_COOLDOWN_SECONDS)
 
+    def _slow_active(self) -> bool:
+        """True while free is judged too slow (and the hourly paid cap is not used up)."""
+        if not self._free_slow:
+            return False
+        now = time.monotonic()
+        self._paid_reply_times = [t for t in self._paid_reply_times if now - t < 3600]
+        return len(self._paid_reply_times) < PAID_REPLY_CAP_PER_HOUR
+
+    def _mark_slow(self, why: str) -> None:
+        """Free streamed too slowly: use paid from now on and start probing free in the background."""
+        if self._free_slow:
+            return
+        self._free_slow = True
+        _LOGGER.warning("Fish free model too slow (%s), using %s until free recovers", why, PAID_FALLBACK_MODEL)
+        self._probe_task = self.hass.async_create_background_task(self._probe_loop(), "fish_audio_free_probe")
+
+    async def _probe_once(self) -> float:
+        """Stream one sentence from the free model and return audio seconds per wall second (0 on failure)."""
+        params = self._stream_params({})
+        params["model"] = self.sub_entry.data[CONF_BACKEND]
+
+        async def text():
+            yield PROBE_TEXT + " "
+            yield FlushEvent()
+
+        t0 = time.monotonic(); n = 0
+        try:
+            async with asyncio.timeout(60):
+                async for chunk in self.client.tts.stream_websocket(
+                    text(), reference_id=params["reference_id"], latency=params["latency"], speed=params["speed"],
+                    model=params["model"], format="pcm", config=params["config"],
+                    ws_options=WebSocketOptions(max_message_size_bytes=WS_MAX_MESSAGE_BYTES),
+                ):
+                    n += len(chunk)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("Fish free probe failed: %s", err)
+            return 0.0
+        wall = time.monotonic() - t0
+        return (n / 2 / PCM_RATE) / wall if wall > 0 and n else 0.0
+
+    async def _probe_loop(self) -> None:
+        passes = 0
+        try:
+            while True:
+                await asyncio.sleep(SLOW_PROBE_INTERVAL)
+                rtf = await self._probe_once()
+                passes = passes + 1 if rtf >= PROBE_RTF else 0
+                _LOGGER.debug("Fish free probe rtf=%.2f passes=%d", rtf, passes)
+                if passes >= SLOW_PROBE_PASSES:
+                    self._free_slow = False
+                    _LOGGER.warning("Fish free model recovered (probe %.1fx real time), back to free", rtf)
+                    return
+        finally:
+            self._probe_task = None
+
     def _resolve_params(self, options: dict[str, Any]) -> dict[str, Any]:
         """Validate options and return the keyword arguments for the Fish API."""
         voice_id = options.get(CONF_VOICE_ID, self.sub_entry.data.get(CONF_VOICE_ID))
@@ -204,8 +273,8 @@ class FishAudioTTSEntity(TextToSpeechEntity):
         mp3_bitrate = int(mp3_bitrate)
         opus_bitrate = int(opus_bitrate)
 
-        if (isinstance(backend, str) and backend.endswith("-free")
-                and time.monotonic() < self._free_down_until):
+        if isinstance(backend, str) and backend.endswith("-free") and (
+                time.monotonic() < self._free_down_until or self._slow_active()):
             backend = PAID_FALLBACK_MODEL
         if voice_id is None:
             raise ServiceValidationError("Voice ID not configured")
@@ -441,6 +510,10 @@ class FishAudioTTSEntity(TextToSpeechEntity):
         if not to_send and consumed_all:
             return
         got_audio = False
+        is_free = str(params["model"]).endswith("-free")
+        if self._free_slow and not is_free:
+            self._paid_reply_times.append(time.monotonic())
+        w_first = w_last = 0.0; w_bytes = 0; w_gap = 0.0
         try:
             async for chunk in self.client.tts.stream_websocket(
                 events(),
@@ -452,8 +525,20 @@ class FishAudioTTSEntity(TextToSpeechEntity):
                 config=params["config"],
                 ws_options=WebSocketOptions(max_message_size_bytes=WS_MAX_MESSAGE_BYTES),
             ):
+                now = time.monotonic()
+                if got_audio:
+                    w_gap = max(w_gap, now - w_last)
+                else:
+                    w_first = now
+                w_last = now; w_bytes += len(chunk)
                 got_audio = True
                 yield chunk
+            if is_free and not self._free_slow:
+                dur = w_bytes / 2 / PCM_RATE
+                span = w_last - w_first
+                # Judged on the audio after the first chunk: it must arrive at least as fast as it plays.
+                if dur >= SLOW_MIN_AUDIO and (w_gap > SLOW_MAX_STALL or (span > 0 and dur / span < SLOW_RTF)):
+                    self._mark_slow(f"{dur:.1f}s audio over {span:.1f}s, longest gap {w_gap:.1f}s")
             return
         except Exception as err:  # noqa: BLE001
             why = "; ".join(f"{type(e).__name__}: {e}" for e in (getattr(err, "exceptions", None) or [err]))
