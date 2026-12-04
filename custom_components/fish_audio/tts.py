@@ -25,6 +25,7 @@
 import asyncio
 import hashlib
 import os
+import re
 import struct
 import time
 from collections.abc import AsyncGenerator
@@ -113,6 +114,18 @@ ACK_PHRASES = (
     "Searching, may take a while.", "Looking it up, may take a bit.", "Checking online, takes a bit.",
 )
 _LOGGER = logging.getLogger(__name__)
+
+
+# Emotion cues (2026-12-04): the persona writes S1-style "(sarcastic)"; Fish S2 models need "[sarcastic]" and read
+# parentheses aloud. Convert short (<= 4 words) parenthesised cues to square brackets for non-S1 models.
+_CUE_RE = re.compile(r"\(([A-Za-z][A-Za-z ,'-]{0,40})\)")
+
+
+def _fish_cues(text: str, model: Any = "") -> str:
+    """Turn '(sarcastic)' into '[sarcastic]' for S2 models."""
+    if str(model).startswith("s1"):
+        return text
+    return _CUE_RE.sub(lambda m: f"[{m.group(1)}]" if len(m.group(1).split()) <= 4 else m.group(0), text)
 
 
 async def async_setup_entry(
@@ -322,6 +335,7 @@ class FishAudioTTSEntity(TextToSpeechEntity):
         _LOGGER.debug("Getting TTS audio for %s", message)
 
         params = self._resolve_params(options)
+        message = _fish_cues(message, params["model"])
 
         try:
             try:
@@ -482,8 +496,8 @@ class FishAudioTTSEntity(TextToSpeechEntity):
                 except StopAsyncIteration:
                     consumed_all = True
                     rest = detector.finish()
-                    return [rest] if rest and rest.strip() else None
-                if got := [x for x in detector.add_chunk(text_chunk) if x.strip()]:
+                    return [_fish_cues(rest, params["model"])] if rest and rest.strip() else None
+                if got := [_fish_cues(x, params["model"]) for x in detector.add_chunk(text_chunk) if x.strip()]:
                     return got
             return None
 
@@ -614,6 +628,7 @@ class FishAudioTTSEntity(TextToSpeechEntity):
         boundary_detector = SentenceBoundaryDetector()
 
         def start(sentence: str) -> None:
+            sentence = _fish_cues(sentence, params["model"])
             out: asyncio.Queue = asyncio.Queue()
             tasks.append(
                 asyncio.create_task(self._fetch_sentence(sentence, params, out, semaphore))
