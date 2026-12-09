@@ -8,7 +8,7 @@
 # short-reply ack caching to disk (see _ack_* methods), and an automatic
 # fallback from the free Fish model to the paid PAID_FALLBACK_MODEL below
 # when the free one errors (logged as a WARNING -- grep `ha core logs` for
-# "Fish free model failed" to see when/why that happened).
+# "Fish free model too slow" (failures are logged with "failed:") to see when/why that happened).
 #
 # Public repo (Apache-2.0): github.com/slm020/ha-fish-audio -- this file
 # can diverge from what's committed there; if you change this live copy,
@@ -91,7 +91,6 @@ WAV_HEADER = (b"RIFF" + struct.pack("<I", 0xFFFFFFFF) + b"WAVEfmt "
               + b"data" + struct.pack("<I", 0xFFFFFFFF))
 # If the free model errors or is retired, use this paid model for a while instead of going silent.
 PAID_FALLBACK_MODEL = "s2.1-pro"
-FREE_COOLDOWN_SECONDS = 300
 # Slow-free detection (2026-11-30): the free model sometimes streams at well under real time, which makes the speaker
 # stutter. When a free reply arrives too slowly, replies go to the paid model; a background probe then tests the free
 # model every SLOW_PROBE_INTERVAL s (free, never heard) and releases it after SLOW_PROBE_PASSES fast probes in a row.
@@ -160,7 +159,6 @@ class FishAudioTTSEntity(TextToSpeechEntity):
         self.sub_entry = sub_entry
         self._ack_mem: dict[str, bytes] = {}
         self._ack_filling: set[str] = set()
-        self._free_down_until = 0.0
         self._free_slow = False
         self._probe_task: asyncio.Task | None = None
         self._paid_reply_times: list[float] = []
@@ -201,10 +199,8 @@ class FishAudioTTSEntity(TextToSpeechEntity):
         return params
 
     def _free_failed(self, err: Exception) -> None:
-        """Remember that the free model failed, so the next requests go straight to the paid one."""
-        self._free_down_until = time.monotonic() + FREE_COOLDOWN_SECONDS
-        _LOGGER.warning("Fish free model failed (%s), using %s for %d s",
-                        err, PAID_FALLBACK_MODEL, FREE_COOLDOWN_SECONDS)
+        """Free model failed in any way (error, rate limit, drop): same path as too slow, paid until probes pass."""
+        self._mark_slow(f"failed: {err}")
 
     def _slow_active(self) -> bool:
         """True while free is judged too slow (and the hourly paid cap is not used up)."""
@@ -287,7 +283,7 @@ class FishAudioTTSEntity(TextToSpeechEntity):
         opus_bitrate = int(opus_bitrate)
 
         if isinstance(backend, str) and backend.endswith("-free") and (
-                time.monotonic() < self._free_down_until or self._slow_active()):
+                self._slow_active()):
             backend = PAID_FALLBACK_MODEL
         if voice_id is None:
             raise ServiceValidationError("Voice ID not configured")
@@ -558,6 +554,8 @@ class FishAudioTTSEntity(TextToSpeechEntity):
             why = "; ".join(f"{type(e).__name__}: {e}" for e in (getattr(err, "exceptions", None) or [err]))
             if got_audio:
                 _LOGGER.error("Fish Audio WebSocket stream failed mid-reply: %s", why)
+                if is_free:
+                    self._free_failed(err)  # any free failure -> paid until probes pass
                 raise
             _LOGGER.warning("Fish Audio WebSocket failed (%s), falling back to HTTP", why)
             if str(params["model"]).endswith("-free"):
